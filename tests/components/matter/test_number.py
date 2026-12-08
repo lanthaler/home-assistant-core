@@ -931,3 +931,89 @@ async def test_aqara_led_strip_t2(
     state = hass.states.get("number.aqara_led_strip_t2_music_sync_sensitivity")
     assert state
     assert state.state == "80"
+
+
+@pytest.mark.parametrize("node_fixture", ["aqara_led_strip_t2"])
+async def test_aqara_led_strip_t2_dimming_range(
+    hass: HomeAssistant,
+    matter_client: MagicMock,
+    matter_node: MatterNode,
+) -> None:
+    """Test dimming range number entities and dynamic bounds on Aqara LED Strip T2."""
+    min_entity_id = "number.aqara_led_strip_t2_minimum_dimming_level"
+    max_entity_id = "number.aqara_led_strip_t2_maximum_dimming_level"
+
+    min_state = hass.states.get(min_entity_id)
+    assert min_state
+    assert min_state.state == "1"
+    assert min_state.attributes["min"] == 1
+    assert min_state.attributes["max"] == 99
+
+    max_state = hass.states.get(max_entity_id)
+    assert max_state
+    assert max_state.state == "100"
+    assert max_state.attributes["min"] == 2
+    assert max_state.attributes["max"] == 100
+
+    # Set minimum dimming level
+    await hass.services.async_call(
+        "number",
+        "set_value",
+        {"entity_id": min_entity_id, "value": 20},
+        blocking=True,
+    )
+
+    assert matter_client.write_attribute.call_count == 1
+    assert matter_client.write_attribute.call_args == call(
+        node_id=matter_node.node_id,
+        attribute_path=create_attribute_path_from_attribute(
+            endpoint_id=1,
+            attribute=custom_clusters.AqaraLedStripCluster.Attributes.DimmingRangeMin,
+        ),
+        value=20,
+    )
+    matter_client.write_attribute.reset_mock()
+
+    # Updating DimmingRangeMin dynamically updates the minimum bound of DimmingRangeMax
+    set_node_attribute(matter_node, 1, 291503119, 2, 20)
+    await trigger_subscription_callback(hass, matter_client)
+
+    min_state = hass.states.get(min_entity_id)
+    assert min_state
+    assert min_state.state == "20"
+
+    max_state = hass.states.get(max_entity_id)
+    assert max_state
+    assert max_state.attributes["min"] == 21
+    assert max_state.attributes["max"] == 100
+
+    # Set maximum dimming level
+    await hass.services.async_call(
+        "number",
+        "set_value",
+        {"entity_id": max_entity_id, "value": 80},
+        blocking=True,
+    )
+
+    assert matter_client.write_attribute.call_count == 1
+    assert matter_client.write_attribute.call_args == call(
+        node_id=matter_node.node_id,
+        attribute_path=create_attribute_path_from_attribute(
+            endpoint_id=1,
+            attribute=custom_clusters.AqaraLedStripCluster.Attributes.DimmingRangeMax,
+        ),
+        value=80,
+    )
+
+    # Updating DimmingRangeMax dynamically updates the maximum bound of DimmingRangeMin
+    set_node_attribute(matter_node, 1, 291503119, 1, 80)
+    await trigger_subscription_callback(hass, matter_client)
+
+    max_state = hass.states.get(max_entity_id)
+    assert max_state
+    assert max_state.state == "80"
+
+    min_state = hass.states.get(min_entity_id)
+    assert min_state
+    assert min_state.attributes["min"] == 1
+    assert min_state.attributes["max"] == 79

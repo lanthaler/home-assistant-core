@@ -6,6 +6,7 @@ from typing import Any, override
 from chip.clusters import Objects as clusters
 from chip.clusters.Objects import NullValue
 from matter_server.client.models import device_types
+from matter_server.common import custom_clusters
 
 from homeassistant.components.light import (
     DEFAULT_MAX_KELVIN,
@@ -19,10 +20,11 @@ from homeassistant.components.light import (
 )
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import color as color_util
 
-from .const import LOGGER, MATTER_MAX_MIREDS
+from .const import DOMAIN, LOGGER, MATTER_MAX_MIREDS
 from .entity import MatterEntity, MatterEntityDescription
 from .helpers import MatterConfigEntry
 from .models import MatterDiscoverySchema
@@ -40,6 +42,57 @@ COLOR_MODE_MAP = {
     _CC_COLOR_MODE.kCurrentHueAndCurrentSaturation: ColorMode.HS,
     _CC_COLOR_MODE.kCurrentXAndCurrentY: ColorMode.XY,
     _CC_COLOR_MODE.kColorTemperatureMireds: ColorMode.COLOR_TEMP,
+}
+
+AQARA_LIGHTING_EFFECTS: dict[int, str] = {
+    0: "relax_white",
+    1: "read",
+    2: "work",
+    3: "night",
+    4: "mindful_breathing",
+    5: "wake",
+    6: "sleep",
+    7: "candlelight",
+    8: "security",
+    9: "christmas",
+    10: "candy_cane",
+    11: "halloween",
+    12: "fourth_of_july",
+    13: "thanksgiving",
+    14: "new_years_eve",
+    15: "cheer",
+    16: "euphoria",
+    17: "dopamine",
+    18: "neon",
+    19: "sunset",
+    20: "blues",
+    21: "stream",
+    22: "ripples",
+    23: "fireflies",
+    24: "secret_garden",
+    25: "warm",
+    26: "focus",
+    27: "chinese_new_year",
+    28: "easter",
+    29: "valentines_day",
+    30: "fathers_day",
+    31: "mothers_day",
+    32: "holiday",
+    33: "four_leaf_clover",
+    34: "highlight",
+    35: "relax",
+    36: "healing",
+    37: "sweet",
+    38: "joy",
+    39: "dream",
+    40: "dynamic",
+    41: "early_spring",
+    42: "high_summer",
+    43: "winter_snow",
+    44: "dusk",
+    45: "ocean",
+    46: "morning_fog",
+    47: "nebula",
 }
 
 # there's a bug in (at least) Espressif's implementation of light transitions
@@ -106,10 +159,12 @@ class MatterLight(MatterEntity, LightEntity):
     _supports_brightness = False
     _supports_color = False
     _supports_color_temperature = False
+    _supports_aqara_effects = False
     _transitions_disabled = False
     _platform_translation_key = "light"
     _attr_min_color_temp_kelvin = DEFAULT_MIN_KELVIN
     _attr_max_color_temp_kelvin = DEFAULT_MAX_KELVIN
+    _aqara_effect_name_to_id: dict[str, int]
 
     async def _set_xy_color(
         self, xy_color: tuple[float, float], transition: float = 0.0
@@ -184,6 +239,20 @@ class MatterLight(MatterEntity, LightEntity):
                 level=level,
                 # transition in matter is measured in tenths of a second
                 transitionTime=int(transition * 10),
+            )
+        )
+
+    async def _set_aqara_effect(self, effect: str) -> None:
+        """Set Aqara lighting effect."""
+        if (effect_id := self._aqara_effect_name_to_id.get(effect)) is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="invalid_effect",
+                translation_placeholders={"effect": effect},
+            )
+        await self.send_device_command(
+            custom_clusters.AqaraLedStripCluster.Commands.SetEffect(
+                effectID=effect_id,
             )
         )
 
@@ -311,11 +380,14 @@ class MatterLight(MatterEntity, LightEntity):
         xy_color = kwargs.get(LightServiceArgument.XY_COLOR)
         color_temp_kelvin = kwargs.get(LightServiceArgument.COLOR_TEMP_KELVIN)
         brightness = kwargs.get(LightServiceArgument.BRIGHTNESS)
+        effect = kwargs.get(LightServiceArgument.EFFECT)
         transition = kwargs.get(LightServiceArgument.TRANSITION, 0)
         if self._transitions_disabled:
             transition = 0
 
-        if self.supported_color_modes is not None:
+        if effect is not None and self._supports_aqara_effects:
+            await self._set_aqara_effect(effect)
+        elif self.supported_color_modes is not None:
             if hs_color is not None and ColorMode.HS in self.supported_color_modes:
                 await self._set_hs_color(hs_color, transition)
             elif xy_color is not None and ColorMode.XY in self.supported_color_modes:
@@ -407,6 +479,12 @@ class MatterLight(MatterEntity, LightEntity):
             ):
                 self._attr_supported_features |= LightEntityFeature.TRANSITION
 
+            if self._entity_info.endpoint.has_attribute(
+                None, custom_clusters.AqaraLedStripCluster.Attributes.Effect
+            ):
+                self._supports_aqara_effects = True
+                self._attr_supported_features |= LightEntityFeature.EFFECT
+
             LOGGER.debug(
                 "Supported color modes: %s for %s",
                 self._attr_supported_color_modes,
@@ -449,6 +527,31 @@ class MatterLight(MatterEntity, LightEntity):
             self._attr_color_mode = ColorMode.BRIGHTNESS
         else:
             self._attr_color_mode = ColorMode.ONOFF
+
+        if self._supports_aqara_effects:
+            effects_by_id = dict(AQARA_LIGHTING_EFFECTS)
+            custom_effects: (
+                list[
+                    custom_clusters.AqaraLedStripCluster.Structs.AqaraCustomLightingEffectStruct
+                ]
+                | None
+            ) = self.get_matter_attribute_value(
+                custom_clusters.AqaraLedStripCluster.Attributes.CustomEffects
+            )
+            if custom_effects:
+                for custom_effect in custom_effects:
+                    if custom_effect.name:
+                        effects_by_id[custom_effect.effectID] = custom_effect.name
+            self._aqara_effect_name_to_id = {
+                name: effect_id for effect_id, name in effects_by_id.items()
+            }
+            self._attr_effect_list = list(self._aqara_effect_name_to_id)
+            effect_id = self.get_matter_attribute_value(
+                custom_clusters.AqaraLedStripCluster.Attributes.Effect
+            )
+            self._attr_effect = (
+                effects_by_id.get(effect_id) if effect_id is not None else None
+            )
 
     def _check_transition_blocklist(self) -> None:
         """Check if this device is reported to have non working transitions."""
@@ -495,6 +598,8 @@ DISCOVERY_SCHEMAS = [
             clusters.ColorControl.Attributes.CurrentX,
             clusters.ColorControl.Attributes.CurrentY,
             clusters.ColorControl.Attributes.ColorTemperatureMireds,
+            custom_clusters.AqaraLedStripCluster.Attributes.Effect,
+            custom_clusters.AqaraLedStripCluster.Attributes.CustomEffects,
         ),
         device_type=(
             device_types.ColorTemperatureLight,

@@ -43,6 +43,12 @@
       "cook_time": {
         "default": "mdi:microwave"
       },
+      "dimming_range_max": {
+        "default": "mdi:brightness-7"
+      },
+      "dimming_range_min": {
+        "default": "mdi:brightness-5"
+      },
       "music_sync_sensitivity": {
         "default": "mdi:microphone-settings"
       },
